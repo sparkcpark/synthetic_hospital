@@ -307,46 +307,35 @@ def _normalize_entries(entries: list, default_acuity: str) -> list[dict]:
 def _dedup_across_lists(
     active: list[dict], chronic: list[dict]
 ) -> tuple[list[dict], list[dict]]:
-    """Deduplicate within and across active/chronic lists at 3-char ICD-10 level.
+    """Deduplicate within and across lists using full normalized ICD-10 codes.
 
-    If same category appears in both, keep only the active entry.
+    If same code appears in both lists, keep only the active entry.
     """
     ACUITY_RANK = {"acute_on_chronic": 3, "acute": 2, "chronic": 1}
 
     def _dedup_single(entries: list[dict]) -> list[dict]:
         seen: dict[str, dict] = {}
         for e in entries:
-            cat = normalize_icd10(e["icd10"])[:3]
+            cat = normalize_icd10(e["icd10"])
             if not cat:
                 continue
-            # S/T injury: 5-char dedup
-            if cat[0] in ("S", "T"):
-                cat = normalize_icd10(e["icd10"])[:5]
             existing = seen.get(cat)
             if existing is None:
                 seen[cat] = e
             else:
-                # Keep higher acuity, more specific code
+                # Keep the entry with higher acuity
                 if ACUITY_RANK.get(e["acuity"], 0) > ACUITY_RANK.get(existing["acuity"], 0):
-                    seen[cat] = e
-                elif (ACUITY_RANK.get(e["acuity"], 0) == ACUITY_RANK.get(existing["acuity"], 0)
-                      and len(normalize_icd10(e["icd10"])) > len(normalize_icd10(existing["icd10"]))):
                     seen[cat] = e
         return list(seen.values())
 
     active = _dedup_single(active)
     chronic = _dedup_single(chronic)
 
-    # Cross-list dedup: if same category in both, keep active only
-    active_cats = set()
-    for e in active:
-        cat = normalize_icd10(e["icd10"])[:3]
-        if cat and cat[0] in ("S", "T"):
-            cat = normalize_icd10(e["icd10"])[:5]
-        active_cats.add(cat)
-
-    chronic = [e for e in chronic
-               if (normalize_icd10(e["icd10"])[:5] if normalize_icd10(e["icd10"])[:1] in ("S", "T")
-                   else normalize_icd10(e["icd10"])[:3]) not in active_cats]
+    # Cross-list dedup: if the same ICD-10 code appears in both, keep active only
+    active_codes = {normalize_icd10(e["icd10"]) for e in active}
+    chronic = [
+        e for e in chronic
+        if normalize_icd10(e["icd10"]) not in active_codes
+    ]
 
     return active, chronic
