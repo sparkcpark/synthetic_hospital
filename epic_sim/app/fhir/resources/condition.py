@@ -30,6 +30,7 @@ class Condition(DomainResource):
         dx: Diagnosis,
         patient_id: int | None = None,
         encounter_id: int | None = None,
+        encounter_date: str | None = None,
         category_code: str = "encounter-diagnosis",
     ) -> Condition:
         # Build CodeableConcept for the diagnosis
@@ -90,4 +91,5 @@ class Condition(DomainResource):
             code=code,
             subject=subject,
             encounter=encounter_ref,
+            recorded_date=encounter_date,
         )

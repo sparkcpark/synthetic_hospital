@@ -12,7 +12,7 @@ from __future__ import annotations
 import json
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
-from sqlalchemy import func, select
+from sqlalchemy import case, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -83,6 +83,33 @@ def _make_bundle(
         ],
     )
     return bundle.model_dump(by_alias=True, exclude_none=True)
+
+
+async def _question_encounters(db: AsyncSession, where) -> dict[int, LongitudinalEncounter]:
+    """Map each source question to the encounter built from it, earliest encounter first."""
+    result = await db.execute(
+        select(LongitudinalEncounter).where(where).order_by(LongitudinalEncounter.encounter_order)
+    )
+    mapping: dict[int, LongitudinalEncounter] = {}
+    for enc in result.scalars().all():
+        if not enc.source_question_ids:
+            continue
+        # Stored as JSON arrays like "[6235]" or "[6235, 1280]"
+        try:
+            parsed = json.loads(enc.source_question_ids)
+            ids = [int(x) for x in parsed] if isinstance(parsed, list) else [int(parsed)]
+        except (json.JSONDecodeError, ValueError):
+            # Fallback: try comma-separated
+            parts = (p.strip().strip("[]") for p in enc.source_question_ids.split(","))
+            ids = [int(p) for p in parts if p.isdigit()]
+        for qid in ids:
+            mapping.setdefault(qid, enc)
+    return mapping
+
+
+def _visit_order(column, question_encounter: dict[int, LongitudinalEncounter]):
+    """SQL expression that sorts rows by the encounter their question belongs to."""
+    return case({qid: i for i, qid in enumerate(question_encounter)}, value=column)
 
 
 # ── Metadata ─────────────────────────────────────────────────
@@ -246,36 +273,14 @@ async def search_condition(
     if patient is None:
         raise HTTPException(status_code=400, detail="'patient' parameter is required")
 
-    # Get encounters for this patient
-    enc_q = select(LongitudinalEncounter.source_question_ids).where(
-        LongitudinalEncounter.patient_id == patient
-    )
-    enc_result = await db.execute(enc_q)
-    rows = enc_result.scalars().all()
-
-    # Collect all question IDs (stored as JSON arrays like "[6235]" or "[6235, 1280]")
-    question_ids = set()
-    for sq_ids in rows:
-        if sq_ids:
-            try:
-                parsed = json.loads(sq_ids)
-                if isinstance(parsed, list):
-                    question_ids.update(int(x) for x in parsed)
-                else:
-                    question_ids.add(int(parsed))
-            except (json.JSONDecodeError, ValueError):
-                # Fallback: try comma-separated
-                for qid_str in sq_ids.split(","):
-                    qid_str = qid_str.strip().strip("[]")
-                    if qid_str.isdigit():
-                        question_ids.add(int(qid_str))
-
+    question_encounter = await _question_encounters(db, LongitudinalEncounter.patient_id == patient)
+    question_ids = list(question_encounter)
     if not question_ids:
         return _make_bundle([], 0, offset=_offset, count=_count)
 
     # Get diagnoses via question_diagnoses (correct role only for problem list)
     q = (
-        select(Diagnosis, QuestionDiagnosis.role)
+        select(Diagnosis, QuestionDiagnosis.question_id)
         .join(QuestionDiagnosis, Diagnosis.diagnosis_id == QuestionDiagnosis.diagnosis_id)
         .where(QuestionDiagnosis.question_id.in_(question_ids))
     )
@@ -318,13 +323,23 @@ async def search_condition(
             count_q = count_q.where((Diagnosis.icd10_code == code) | (Diagnosis.snomed_id == code))
     total = (await db.execute(count_q)).scalar() or 0
 
-    # Deduplicate by diagnosis_id, paginate
-    q = q.distinct(Diagnosis.diagnosis_id).offset(_offset).limit(_count)
+    # One Condition per diagnosis, linked to the first encounter that recorded it
+    q = q.distinct(Diagnosis.diagnosis_id).order_by(
+        Diagnosis.diagnosis_id, _visit_order(QuestionDiagnosis.question_id, question_encounter)
+    )
+    q = q.offset(_offset).limit(_count)
     result = await db.execute(q)
 
     entries = []
-    for dx, role in result.all():
-        cond = Condition.from_db(dx, patient_id=patient, category_code=cat_code)
+    for dx, question_id in result.all():
+        enc = question_encounter[question_id]
+        cond = Condition.from_db(
+            dx,
+            patient_id=patient,
+            encounter_id=enc.encounter_id,
+            encounter_date=enc.encounter_date,
+            category_code=cat_code,
+        )
         entries.append(cond.model_dump(by_alias=True, exclude_none=True))
 
     return _make_bundle(entries, total, offset=_offset, count=_count)
@@ -334,18 +349,46 @@ async def search_condition(
 
 @router.get("/Observation/{observation_id}")
 async def read_observation(
-    observation_id: int,
+    observation_id: str,
     user: CurrentUser = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
     _require_scope(user, "Observation")
-    result = await db.execute(
-        select(ClinicalFinding).where(ClinicalFinding.finding_id == observation_id)
+    # "<finding>-<encounter>" is a finding recorded at a visit; "<finding>" alone is the bare concept
+    finding_id, _, encounter_id = observation_id.partition("-")
+    not_found = HTTPException(status_code=404, detail="Observation not found")
+    if not finding_id.isdecimal() or ("-" in observation_id and not encounter_id.isdecimal()):
+        raise not_found
+
+    if not encounter_id:
+        cf = await db.get(ClinicalFinding, int(finding_id))
+        if cf is None:
+            raise not_found
+        return Observation.from_db(cf).model_dump(by_alias=True, exclude_none=True)
+
+    question_encounter = await _question_encounters(
+        db, LongitudinalEncounter.encounter_id == int(encounter_id)
     )
-    cf = result.scalar_one_or_none()
-    if cf is None:
-        raise HTTPException(status_code=404, detail="Observation not found")
-    return Observation.from_db(cf).model_dump(by_alias=True, exclude_none=True)
+    row = (
+        await db.execute(
+            select(ClinicalFinding, QuestionFinding)
+            .join(QuestionFinding, ClinicalFinding.finding_id == QuestionFinding.finding_id)
+            .where(ClinicalFinding.finding_id == int(finding_id))
+            .where(QuestionFinding.question_id.in_(list(question_encounter)))
+            .limit(1)
+        )
+    ).first()
+    if row is None:
+        raise not_found
+    cf, qf = row
+    enc = question_encounter[qf.question_id]
+    return Observation.from_db(
+        cf,
+        qf=qf,
+        patient_id=enc.patient_id,
+        encounter_id=enc.encounter_id,
+        encounter_date=enc.encounter_date,
+    ).model_dump(by_alias=True, exclude_none=True)
 
 
 @router.get("/Observation")
@@ -363,29 +406,8 @@ async def search_observation(
     if patient is None:
         raise HTTPException(status_code=400, detail="'patient' parameter is required")
 
-    # Get question IDs for this patient
-    enc_q = select(LongitudinalEncounter.source_question_ids).where(
-        LongitudinalEncounter.patient_id == patient
-    )
-    enc_result = await db.execute(enc_q)
-
-    # Collect all question IDs (stored as JSON arrays like "[6235]" or "[6235, 1280]")
-    question_ids = set()
-    for sq_ids in enc_result.scalars().all():
-        if sq_ids:
-            try:
-                parsed = json.loads(sq_ids)
-                if isinstance(parsed, list):
-                    question_ids.update(int(x) for x in parsed)
-                else:
-                    question_ids.add(int(parsed))
-            except (json.JSONDecodeError, ValueError):
-                # Fallback: try comma-separated
-                for qid_str in sq_ids.split(","):
-                    qid_str = qid_str.strip().strip("[]")
-                    if qid_str.isdigit():
-                        question_ids.add(int(qid_str))
-
+    question_encounter = await _question_encounters(db, LongitudinalEncounter.patient_id == patient)
+    question_ids = list(question_encounter)
     if not question_ids:
         return _make_bundle([], 0, offset=_offset, count=_count)
 
@@ -408,9 +430,8 @@ async def search_observation(
         if types:
             q = q.where(ClinicalFinding.finding_type.in_(types))
 
-    # Count distinct findings
     count_q = (
-        select(func.count(func.distinct(ClinicalFinding.finding_id)))
+        select(func.count())
         .select_from(ClinicalFinding)
         .join(QuestionFinding, ClinicalFinding.finding_id == QuestionFinding.finding_id)
         .where(QuestionFinding.question_id.in_(question_ids))
@@ -428,12 +449,23 @@ async def search_observation(
             count_q = count_q.where(ClinicalFinding.finding_type.in_(types_count))
     total = (await db.execute(count_q)).scalar() or 0
 
-    q = q.distinct(ClinicalFinding.finding_id).offset(_offset).limit(_count)
+    # One Observation per finding and encounter, in visit order
+    q = q.order_by(
+        _visit_order(QuestionFinding.question_id, question_encounter), ClinicalFinding.finding_id
+    )
+    q = q.offset(_offset).limit(_count)
     result = await db.execute(q)
 
     entries = []
     for cf, qf in result.all():
-        obs = Observation.from_db(cf, qf=qf, patient_id=patient)
+        enc = question_encounter[qf.question_id]
+        obs = Observation.from_db(
+            cf,
+            qf=qf,
+            patient_id=patient,
+            encounter_id=enc.encounter_id,
+            encounter_date=enc.encounter_date,
+        )
         entries.append(obs.model_dump(by_alias=True, exclude_none=True))
 
     return _make_bundle(entries, total, offset=_offset, count=_count)
