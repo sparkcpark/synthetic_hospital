@@ -33,6 +33,7 @@ class Observation(DomainResource):
     code: CodeableConcept | None = None
     subject: Reference | None = None
     encounter: Reference | None = None
+    effective_date_time: str | None = Field(None, alias="effectiveDateTime")
     value_quantity: Quantity | None = Field(None, alias="valueQuantity")
     value_string: str | None = Field(None, alias="valueString")
     value_codeable_concept: CodeableConcept | None = Field(None, alias="valueCodeableConcept")
@@ -46,6 +47,7 @@ class Observation(DomainResource):
         qf: QuestionFinding | None = None,
         patient_id: int | None = None,
         encounter_id: int | None = None,
+        encounter_date: str | None = None,
     ) -> Observation:
         # Code — LOINC primary for lab_value, SNOMED secondary
         codings = []
@@ -89,11 +91,13 @@ class Observation(DomainResource):
         encounter_ref = Reference(reference=f"Encounter/{encounter_id}") if encounter_id else None
 
         return cls(
-            id=str(cf.finding_id),
+            # The same finding can be recorded at several visits, each with its own value
+            id=f"{cf.finding_id}-{encounter_id}" if encounter_id else str(cf.finding_id),
             category=category,
             code=code,
             subject=subject,
             encounter=encounter_ref,
+            effective_date_time=encounter_date,
             value_quantity=value_quantity,
             value_string=value_string,
         )
