@@ -285,11 +285,10 @@ async def search_condition(
         .where(QuestionDiagnosis.question_id.in_(question_ids))
     )
 
-    # Category filter
+    # Category filter. Distractors are wrong answer options, not diagnoses of the patient
     cat_code = category or "encounter-diagnosis"
-    if cat_code == "problem-list-item":
-        q = q.where(QuestionDiagnosis.role == "correct")
-    # encounter-diagnosis = all roles
+    roles = ["correct"] if cat_code == "problem-list-item" else ["correct", "secondary"]
+    q = q.where(QuestionDiagnosis.role.in_(roles))
 
     # Code filter (ICD-10 or SNOMED)
     if code:
@@ -309,9 +308,8 @@ async def search_condition(
         .select_from(Diagnosis)
         .join(QuestionDiagnosis, Diagnosis.diagnosis_id == QuestionDiagnosis.diagnosis_id)
         .where(QuestionDiagnosis.question_id.in_(question_ids))
+        .where(QuestionDiagnosis.role.in_(roles))
     )
-    if cat_code == "problem-list-item":
-        count_q = count_q.where(QuestionDiagnosis.role == "correct")
     if code:
         if "|" in code:
             system_str, code_val = code.split("|", 1)

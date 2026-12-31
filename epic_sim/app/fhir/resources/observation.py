@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from typing import TYPE_CHECKING
 
 from pydantic import Field
@@ -24,6 +25,17 @@ _CATEGORY_MAP = {
     "medication": ("therapy", "Therapy"),
     "demographic": ("social-history", "Social History"),
 }
+
+# Results that keep their own value when flagged absent, e.g. "pending" or "<0.04 ng/mL"
+_MEASURED_TYPES = {"lab_value", "vital_sign", "procedure_result", "demographic"}
+
+# Names that already state the absence, e.g. "No known drug allergies"
+_NEGATIVE_NAME = re.compile(
+    r"^(non|denies|otherwise healthy|uncomplicated|clear)\b"
+    r"|\b(no|not|without|normal|unremarkable|negative|denied|absent|absence|asymptomatic|afebrile"
+    r"|intact|abstinence|non-user|nonsmoker|noncontributory)\b",
+    re.IGNORECASE,
+)
 
 
 class Observation(DomainResource):
@@ -81,8 +93,27 @@ class Observation(DomainResource):
         # Value from QuestionFinding if available
         value_string = None
         value_quantity = None
+        value_codeable_concept = None
+        note = []
         if qf:
-            if qf.value_numeric is not None:
+            has_value = qf.value_numeric is not None or bool(qf.value_text)
+            if (
+                not qf.present
+                and not _NEGATIVE_NAME.search(cf.display_name)
+                and not (has_value and finding_type in _MEASURED_TYPES)
+            ):
+                # A finding without a value reads as present (FHIR R4 Observation, 10.1.4.4.4)
+                value_codeable_concept = CodeableConcept(
+                    coding=[Coding(
+                        system="http://terminology.hl7.org/CodeSystem/v2-0136",
+                        code="N",
+                        display="No",
+                    )],
+                    text="No",
+                )
+                if qf.value_text:
+                    note = [{"text": qf.value_text}]
+            elif qf.value_numeric is not None:
                 value_quantity = Quantity(value=qf.value_numeric)
             elif qf.value_text:
                 value_string = qf.value_text
@@ -100,4 +131,6 @@ class Observation(DomainResource):
             effective_date_time=encounter_date,
             value_quantity=value_quantity,
             value_string=value_string,
+            value_codeable_concept=value_codeable_concept,
+            note=note,
         )
