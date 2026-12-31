@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from typing import TYPE_CHECKING
 
 from pydantic import Field
@@ -25,6 +26,17 @@ _CATEGORY_MAP = {
     "demographic": ("social-history", "Social History"),
 }
 
+# Results that keep their own value when flagged absent, e.g. "pending" or "<0.04 ng/mL"
+_MEASURED_TYPES = {"lab_value", "vital_sign", "procedure_result", "demographic"}
+
+# Names that already state the absence, e.g. "No known drug allergies"
+_NEGATIVE_NAME = re.compile(
+    r"^(non|denies|otherwise healthy|uncomplicated|clear)\b"
+    r"|\b(no|not|without|normal|unremarkable|negative|denied|absent|absence|asymptomatic|afebrile"
+    r"|intact|abstinence|non-user|nonsmoker|noncontributory)\b",
+    re.IGNORECASE,
+)
+
 
 class Observation(DomainResource):
     resource_type: str = Field("Observation", alias="resourceType")
@@ -33,6 +45,7 @@ class Observation(DomainResource):
     code: CodeableConcept | None = None
     subject: Reference | None = None
     encounter: Reference | None = None
+    effective_date_time: str | None = Field(None, alias="effectiveDateTime")
     value_quantity: Quantity | None = Field(None, alias="valueQuantity")
     value_string: str | None = Field(None, alias="valueString")
     value_codeable_concept: CodeableConcept | None = Field(None, alias="valueCodeableConcept")
@@ -46,6 +59,7 @@ class Observation(DomainResource):
         qf: QuestionFinding | None = None,
         patient_id: int | None = None,
         encounter_id: int | None = None,
+        encounter_date: str | None = None,
     ) -> Observation:
         # Code — LOINC primary for lab_value, SNOMED secondary
         codings = []
@@ -79,8 +93,27 @@ class Observation(DomainResource):
         # Value from QuestionFinding if available
         value_string = None
         value_quantity = None
+        value_codeable_concept = None
+        note = []
         if qf:
-            if qf.value_numeric is not None:
+            has_value = qf.value_numeric is not None or bool(qf.value_text)
+            if (
+                not qf.present
+                and not _NEGATIVE_NAME.search(cf.display_name)
+                and not (has_value and finding_type in _MEASURED_TYPES)
+            ):
+                # A finding without a value reads as present (FHIR R4 Observation, 10.1.4.4.4)
+                value_codeable_concept = CodeableConcept(
+                    coding=[Coding(
+                        system="http://terminology.hl7.org/CodeSystem/v2-0136",
+                        code="N",
+                        display="No",
+                    )],
+                    text="No",
+                )
+                if qf.value_text:
+                    note = [{"text": qf.value_text}]
+            elif qf.value_numeric is not None:
                 value_quantity = Quantity(value=qf.value_numeric)
             elif qf.value_text:
                 value_string = qf.value_text
@@ -89,11 +122,15 @@ class Observation(DomainResource):
         encounter_ref = Reference(reference=f"Encounter/{encounter_id}") if encounter_id else None
 
         return cls(
-            id=str(cf.finding_id),
+            # The same finding can be recorded at several visits, each with its own value
+            id=f"{cf.finding_id}-{encounter_id}" if encounter_id else str(cf.finding_id),
             category=category,
             code=code,
             subject=subject,
             encounter=encounter_ref,
+            effective_date_time=encounter_date,
             value_quantity=value_quantity,
             value_string=value_string,
+            value_codeable_concept=value_codeable_concept,
+            note=note,
         )

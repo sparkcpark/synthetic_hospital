@@ -30,6 +30,7 @@ class Condition(DomainResource):
         dx: Diagnosis,
         patient_id: int | None = None,
         encounter_id: int | None = None,
+        encounter_date: str | None = None,
         category_code: str = "encounter-diagnosis",
     ) -> Condition:
         # Build CodeableConcept for the diagnosis
@@ -49,8 +50,8 @@ class Condition(DomainResource):
 
         code = CodeableConcept(coding=codings, text=dx.display_name)
 
-        # Clinical status
-        clinical_status = CodeableConcept(
+        # Clinical status (a diagnosis read on its own belongs to no patient, so it has none)
+        clinical_status = None if patient_id is None else CodeableConcept(
             coding=[Coding(
                 system="http://terminology.hl7.org/CodeSystem/condition-clinical",
                 code="active",
@@ -59,9 +60,9 @@ class Condition(DomainResource):
         )
 
         # Verification status
-        verification_status = CodeableConcept(
+        verification_status = None if patient_id is None else CodeableConcept(
             coding=[Coding(
-                system="http://terminology.hl7.org/CodeSystem/condition-verificationstatus",
+                system="http://terminology.hl7.org/CodeSystem/condition-ver-status",
                 code="confirmed",
                 display="Confirmed",
             )]
@@ -90,4 +91,5 @@ class Condition(DomainResource):
             code=code,
             subject=subject,
             encounter=encounter_ref,
+            recorded_date=encounter_date,
         )
